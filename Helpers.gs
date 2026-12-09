@@ -193,7 +193,7 @@ function fetchGoogleSource(calendar){
  */
 var sourceCache = {};
 function fetchWithRateLimitRetry(url, params){
-  const rateLimitRetryDelaysMs = [2000, 4000, 8000, 8000];
+  const rateLimitRetryDelaysMs = [2000, 3000, 4000, 5000, 6000, 8000];
   for (var attempt = 0; ; attempt++){
     var response = UrlFetchApp.fetch(url, params);
     if (response.getResponseCode() != 429 || attempt >= rateLimitRetryDelaysMs.length)
