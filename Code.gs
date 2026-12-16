@@ -167,7 +167,7 @@ function startSync(){
   PropertiesService.getUserProperties().setProperty('LastRun', new Date().getTime());
 
   if (onlyFutureEvents)
-    startUpdateTime = new ICAL.Time.fromJSDate(new Date());
+    startUpdateTime = ICAL.Time.fromJSDate(new Date(), true);
 
   //Disable email notification if no mail adress is provided
   emailSummary = emailSummary && email != "";
@@ -192,6 +192,7 @@ function startSync(){
     //------------------------ Get target calendar information------------------------
     var targetCalendar = setupTargetCalendar(targetCalendarName);
     targetCalendarId = targetCalendar.id;
+    var calendarTz = targetCalendar.timeZone || Calendar.Settings.get("timezone").value;
     Logger.log("Working on calendar: " + targetCalendarId);
 
     //------------------------ Parse existing events --------------------------
@@ -200,15 +201,18 @@ function startSync(){
         callWithBackoff(function(){
             return Calendar.Events.list(targetCalendarId, {showDeleted: false, privateExtendedProperty: "fromGAS=true", maxResults: 2500});
         }, defaultMaxRetries);
-      calendarEvents = [].concat(calendarEvents, eventList.items);
+      if (!eventList)
+        throw new Error("Cannot read events from target calendar " + targetCalendarName);
+      calendarEvents = [].concat(calendarEvents, eventList.items || []);
       //loop until we received all events
       while(typeof eventList.nextPageToken !== 'undefined'){
         eventList = callWithBackoff(function(){
           return Calendar.Events.list(targetCalendarId, {showDeleted: false, privateExtendedProperty: "fromGAS=true", maxResults: 2500, pageToken: eventList.nextPageToken});
         }, defaultMaxRetries);
 
-        if (eventList != null)
-          calendarEvents = [].concat(calendarEvents, eventList.items);
+        if (!eventList)
+          throw new Error("Cannot read events from target calendar " + targetCalendarName);
+        calendarEvents = [].concat(calendarEvents, eventList.items || []);
       }
       Logger.log("Fetched " + calendarEvents.length + " existing events from " + targetCalendarName);
       for (var i = 0; i < calendarEvents.length; i++){
@@ -219,18 +223,13 @@ function startSync(){
       }
 
       //------------------------ Parse ical events --------------------------
-      vevents = parseResponses(responses, icsEventsIds);
-      Logger.log("Parsed " + vevents.length + " events from ical sources");
+      vevents = parseResponses(responses, calendarTz);
+      Logger.log("Parsed " + vevents.length + " events from calendar sources");
     }
 
     //------------------------ Process ical events ------------------------
     if (addEventsToCalendar || modifyExistingEvents){
       Logger.log("Processing " + vevents.length + " events");
-      var calendarTz =
-        callWithBackoff(function(){
-          return Calendar.Settings.get("timezone").value;
-        }, defaultMaxRetries);
-
       vevents.forEach(function(e){
         processEvent(e, calendarTz);
       });
@@ -253,7 +252,7 @@ function startSync(){
     //------------------------ Add Recurring Event Instances ------------------------
     Logger.log("Processing " + recurringEvents.length + " Recurrence Instances!");
     for (var recEvent of recurringEvents){
-      processEventInstance(recEvent);
+      processEventInstance(recEvent, calendarTz);
     }
   }
 

@@ -122,17 +122,91 @@ function deleteAllTriggers(){
 }
 
 /**
- * Gets the ressource from the specified URLs.
+ * Shared cache of readable Google calendars, keyed by calendar ID.
+ */
+var googleCalendars;
+
+/**
+ * Extracts the decoded calendar ID from a Google Calendar ICS export URL.
+ * Returns null for other URLs so they can be fetched as ordinary ICS feeds.
+ */
+function googleCalendarIdFromUrl(url){
+  var match = /^https:\/\/(?:calendar|www)\.google\.com\/calendar\/ical\/([^/?#]+)\/(?:public|private(?:-[^/?#]+)?)\/basic\.ics(?:[?#].*)?$/i.exec(url);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+/**
+ * Loads all pages of the account's calendar list once, skipping entries with
+ * free/busy access only.
+ */
+function getGoogleCalendars(){
+  if (!googleCalendars){
+    var calendars = new Map();
+    var pageToken;
+    do {
+      var page = callWithBackoff(function(){
+        return Calendar.CalendarList.list({showHidden: true, maxResults: 250, pageToken: pageToken});
+      }, defaultMaxRetries);
+      if (!page)
+        throw new Error("Cannot read the Google calendar list");
+      for (var calendar of page.items || []){
+        if (["reader", "writer", "owner"].includes(calendar.accessRole))
+          calendars.set(calendar.id, calendar);
+      }
+      pageToken = page.nextPageToken;
+    } while (pageToken);
+    googleCalendars = calendars;
+  }
+  return googleCalendars;
+}
+
+/**
+ * Reads all event pages without expanding recurring series. Cancelled instances
+ * are included so the converter can exclude them from their parent series.
+ * @return {string} Serialized iCalendar source.
+ */
+function fetchGoogleSource(calendar){
+  var events = [];
+  var pageToken;
+  var timeZone = calendar.timeZone;
+  do {
+    var page = callWithBackoff(function(){
+      return Calendar.Events.list(calendar.id, {
+        singleEvents: false, showDeleted: true, maxResults: 2500, pageToken: pageToken
+      });
+    }, defaultMaxRetries);
+    if (!page)
+      throw new Error("Cannot read events from Google Calendar " + calendar.id);
+    events.push(...(page.items || []));
+    timeZone = timeZone || page.timeZone;
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  Logger.log("Reading source events from Google Calendar: " + calendar.summary);
+  return googleEventsToIcal(events, calendar.summary, timeZone);
+}
+
+/**
+ * Gets the resource from the specified URLs.
  *
  * @param {Array.string} sourceCalendarData - Object with multiple fields to control fetching
  * @return {Array.string} The resources fetched from the specified URLs
  */
 var sourceCache = {};
+
 function fetchSourceCalendars(sourceCalendarData){
   var result = []
   for (var data of sourceCalendarData){
     var url = data["src"].replace("webcal://", "https://");
     if (url in sourceCache) {
+      result.push([sourceCache[url], data]);
+      continue;
+    }
+
+    // Optimization: If the calendar is synced to this account, fetch it directly from Google Calendar.
+    var calendarId = googleCalendarIdFromUrl(url);
+    var googleCalendar = calendarId && getGoogleCalendars().get(calendarId);
+    if (googleCalendar){
+      sourceCache[url] = fetchGoogleSource(googleCalendar);
       result.push([sourceCache[url], data]);
       continue;
     }
@@ -185,10 +259,11 @@ function fetchSourceCalendars(sourceCalendarData){
  * @return {Calendar} The calendar retrieved or created
  */
 function setupTargetCalendar(targetCalendarName){
-  var targetCalendar = Calendar.CalendarList.list({showHidden: true, maxResults: 250}).items.filter(function(cal) {
+  var calendars = getGoogleCalendars();
+  var targetCalendar = Array.from(calendars.values()).find(function(cal) {
     return ((cal.summaryOverride || cal.summary) == targetCalendarName) &&
                 (cal.accessRole == "owner" || cal.accessRole == "writer");
-  })[0];
+  });
 
   if(targetCalendar == null){
     Logger.log("Creating Calendar: " + targetCalendarName);
@@ -197,6 +272,7 @@ function setupTargetCalendar(targetCalendarName){
     targetCalendar.description = "Created by GAS";
     targetCalendar.timeZone = Calendar.Settings.get("timezone").value;
     targetCalendar = Calendar.Calendars.insert(targetCalendar);
+    calendars.set(targetCalendar.id, {...targetCalendar, accessRole: "owner"});
   }
 
   return targetCalendar;
@@ -210,7 +286,7 @@ function setupTargetCalendar(targetCalendarName){
  * @param {Array.string} responses - Array with all ical sources
  * @return {Array.ICALComponent} Array with all events found
  */
-function parseResponses(responses){
+function parseResponses(responses, calendarTz){
   var result = [];
   for (var itm of responses){
     var resp = itm[0];
@@ -225,6 +301,8 @@ function parseResponses(responses){
     }
 
     var allEvents = component.getAllSubcomponents("vevent");
+    if (onlyFutureEvents)
+      registerRecurrenceTimeZones(allEvents);
     if (data.filter != undefined)
       allEvents = allEvents.filter(data.filter);
 
@@ -241,6 +319,11 @@ function parseResponses(responses){
     result = [].concat(allEvents, result);
   }
 
+  //No need to process calcelled events as they will be added to gcal's trash anyway
+  result = result.filter(function(event){
+    return event.getFirstPropertyValue('status')?.toLowerCase() != "cancelled";
+  });
+
   if (onlyFutureEvents){
     result = result.filter(function(event){
       try{
@@ -248,43 +331,20 @@ function parseResponses(responses){
           //Keep recurrences to properly filter them later on
           return true;
         }
-        var eventEnde;
-        eventEnde = new ICAL.Time.fromString(event.getFirstPropertyValue('dtend').toString(), event.getFirstProperty('dtend'));
-        return (eventEnde.compare(startUpdateTime) >= 0);
+        return !isBeforeSync(new ICAL.Event(event).endDate, calendarTz, event.getFirstProperty('dtend') || event.getFirstProperty('dtstart'));
       }catch(e){
-        return true;
+        Logger.log("Could not check the end date of source event " + event.getFirstPropertyValue('uid') + ": " + e);
+        throw e;
       }
     });
   }
-
-  //No need to process calcelled events as they will be added to gcal's trash anyway
-  result = result.filter(function(event){
-    try{
-      return (event.getFirstPropertyValue('status').toString().toLowerCase() != "cancelled");
-    }catch(e){
-      return true;
-    }
-  });
 
   result.forEach(function(event){
     if (!event.hasProperty('uid')){
       event.updatePropertyWithValue('uid', Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, event.toString()).toString());
     }
     if(event.hasProperty('recurrence-id')){
-      let recID = new ICAL.Time.fromString(event.getFirstPropertyValue('recurrence-id').toString(), event.getFirstProperty('recurrence-id'));
-      if (event.getFirstProperty('recurrence-id').getParameter('tzid')){
-        let recUTCOffset = 0;
-        let tz = event.getFirstProperty('recurrence-id').getParameter('tzid').toString();
-        if (tz in tzidreplace){
-          tz = tzidreplace[tz];
-        }
-        let jsTime = new Date();
-        let utcTime = new Date(Utilities.formatDate(jsTime, "Etc/GMT", "HH:mm:ss MM/dd/yyyy"));
-        let tgtTime = new Date(Utilities.formatDate(jsTime, tz, "HH:mm:ss MM/dd/yyyy"));
-        recUTCOffset = (tgtTime - utcTime)/-1000;
-        recID = recID.adjust(0,0,0,recUTCOffset).toString() + "Z";
-        event.updatePropertyWithValue('recurrence-id', recID);
-      }
+      let recID = getRecurrenceId(event, calendarTz);
       icsEventsIds.push(event.getFirstPropertyValue('uid').toString() + "_" + recID);
     }
     else{
@@ -293,6 +353,71 @@ function parseResponses(responses){
   });
 
   return result;
+}
+
+/**
+ * Resolves the ICS time zone to a Google-compatible ID, preferring the explicit
+ * TZID. Floating times and unsupported zones use the target calendar's zone.
+ */
+function getIcalTimeZone(time, calendarTz, property){
+  var tzid = property?.getParameter("tzid") || time.timezone;
+  return tzids.includes(tzid) ? tzid : (tzidreplace[tzid] || calendarTz);
+}
+
+/**
+ * Supplies date-specific offsets to ICAL's recurrence iterator when an event
+ * names a supported zone but the feed omits its VTIMEZONE definition.
+ */
+function registerRecurrenceTimeZones(events){
+  for (var event of events){
+    if (!event.hasProperty('rrule') && !event.hasProperty('rdate'))
+      continue;
+    for (var property of event.getAllProperties()){
+      var tzid = property.getParameter('tzid');
+      if (!tzid || ICAL.TimezoneService.has(tzid))
+        continue;
+      var zoneId = tzids.includes(tzid) ? tzid : tzidreplace[tzid];
+      if (!zoneId)
+        continue;
+      var zone = new ICAL.Timezone({tzid: tzid});
+      zone.utcOffset = function(zoneId, time){
+        var wall = time.toString() + (time.isDate ? "T00:00:00" : "");
+        return (Date.parse(wall + "Z") - Utilities.parseDate(wall, zoneId, "yyyy-MM-dd'T'HH:mm:ss")) / 1000;
+      }.bind(null, zoneId);
+      ICAL.TimezoneService.register(tzid, zone);
+    }
+  }
+}
+
+/**
+ * Converts an ICAL time to an instant for comparisons. Unresolved times use the
+ * resolved event zone, and date-only values are interpreted at local midnight.
+ */
+function getIcalInstant(time, calendarTz, property){
+  if (!time.isDate && time.zone !== ICAL.Timezone.localTimezone)
+    return time.toJSDate();
+  var local = time.toString();
+  return Utilities.parseDate(
+    time.isDate ? local + "T00:00:00" : local,
+    getIcalTimeZone(time, calendarTz, property),
+    "yyyy-MM-dd'T'HH:mm:ss"
+  );
+}
+
+/** Compares the time against the cutoff captured at the start of the sync. */
+function isBeforeSync(time, calendarTz, property){
+  return getIcalInstant(time, calendarTz, property).getTime() < startUpdateTime.toJSDate().getTime();
+}
+
+/**
+ * Returns the original occurrence key used for both updates and cleanup.
+ * Timed keys are normalized to UTC; all-day keys retain their calendar date.
+ */
+function getRecurrenceId(event, calendarTz){
+  var property = event.getFirstProperty("recurrence-id");
+  var time = property.getFirstValue();
+  return time.isDate ? time.toString() :
+    ICAL.Time.fromJSDate(getIcalInstant(time, calendarTz, property), true).toString();
 }
 
 /**
@@ -359,7 +484,7 @@ function processEvent(event, calendarTz){
 function createEvent(event, calendarTz){
   event.removeProperty('dtstamp');
   var icalEvent = new ICAL.Event(event, {strictExceptions: true});
-  if (onlyFutureEvents && checkSkipEvent(event, icalEvent)){
+  if (onlyFutureEvents && checkSkipEvent(event, icalEvent, calendarTz)){
     return;
   }
 
@@ -385,29 +510,14 @@ function createEvent(event, calendarTz){
     };
   }
   else{ //Normal (not all-day) event
-    var tzid = icalEvent.startDate.timezone;
-    if (tzids.indexOf(tzid) == -1){
-
-      var oldTzid = tzid;
-      if (tzid in tzidreplace){
-        tzid = tzidreplace[tzid];
-      }
-      else{
-        //floating time
-        tzid = calendarTz;
-      }
-
-      Logger.log("Converting ICS timezone " + oldTzid + " to Google Calendar (IANA) timezone " + tzid);
-    }
-
     newEvent = {
       start: {
         dateTime : icalEvent.startDate.toString(),
-        timeZone : tzid
+        timeZone : getIcalTimeZone(icalEvent.startDate, calendarTz, event.getFirstProperty('dtstart'))
       },
       end: {
         dateTime : icalEvent.endDate.toString(),
-        timeZone : tzid
+        timeZone : getIcalTimeZone(icalEvent.endDate, calendarTz, event.getFirstProperty('dtend') || event.getFirstProperty('dtstart'))
       },
     };
   }
@@ -457,14 +567,14 @@ function createEvent(event, calendarTz){
 
   if (event.hasProperty('organizer')){
     var organizerName = event.getFirstProperty('organizer').getParameter('cn');
-    var organizerMail = event.getFirstProperty('organizer').getParameter('mailto');
+    var organizerMail = /^mailto:(.+)$/i.exec(event.getFirstPropertyValue('organizer'));
     newEvent.organizer = callWithBackoff(function() {
           return Calendar.newEventOrganizer();
         }, defaultMaxRetries);
     if (organizerName)
       newEvent.organizer.displayName = organizerName.toString();
     if (organizerMail)
-      newEvent.organizer.email = organizerMail.toString();
+      newEvent.organizer.email = organizerMail[1];
 
     if (addOrganizerToTitle && organizerName){  
         newEvent.summary = organizerName + ": " + newEvent.summary;
@@ -551,19 +661,13 @@ function createEvent(event, calendarTz){
   }
 
   if (icalEvent.isRecurring()){
-    // Calculate targetTZ's UTC-Offset
-    var calendarUTCOffset = 0;
-    var jsTime = new Date();
-    var utcTime = new Date(Utilities.formatDate(jsTime, "Etc/GMT", "HH:mm:ss MM/dd/yyyy"));
-    var tgtTime = new Date(Utilities.formatDate(jsTime, calendarTz, "HH:mm:ss MM/dd/yyyy"));
-    calendarUTCOffset = tgtTime - utcTime;
-    newEvent.recurrence = parseRecurrenceRule(event, calendarUTCOffset);
+    newEvent.recurrence = parseRecurrenceRule(event, newEvent.start.timeZone || calendarTz);
   }
 
   newEvent.extendedProperties = { private: { MD5 : digest, fromGAS : "true", id : icalEvent.uid } };
 
   if (event.hasProperty('recurrence-id')){
-    newEvent.recurringEventId = event.getFirstPropertyValue('recurrence-id').toString();
+    newEvent.recurringEventId = getRecurrenceId(event, calendarTz);
     newEvent.extendedProperties.private['rec-id'] = newEvent.extendedProperties.private['id'] + "_" + newEvent.recurringEventId;
   }
 
@@ -587,16 +691,19 @@ function createEvent(event, calendarTz){
  * @param {ICAL.Event} icalEvent - The event to process as ICAL.Event object
  * @return {boolean} Wether it's a past event or not
  */
-function checkSkipEvent(event, icalEvent){
+function checkSkipEvent(event, icalEvent, calendarTz){
+  var startProperty = event.getFirstProperty('dtstart');
+  var endProperty = event.getFirstProperty('dtend') || startProperty;
   if (icalEvent.isRecurrenceException()){
-    if((icalEvent.startDate.compare(startUpdateTime) < 0) && (icalEvent.recurrenceId.compare(startUpdateTime) < 0)){
+    if(isBeforeSync(icalEvent.startDate, calendarTz, startProperty) &&
+      isBeforeSync(icalEvent.recurrenceId, calendarTz, event.getFirstProperty('recurrence-id'))){
       Logger.log("Skipping past recurrence exception");
       return true;
     }
   }
   else if(icalEvent.isRecurring()){
     var skip = false; //Indicates if the recurring event and all its instances are in the past
-    if (icalEvent.endDate.compare(startUpdateTime) < 0){//Parenting recurring event is in the past
+    if (isBeforeSync(icalEvent.endDate, calendarTz, endProperty)){//Parenting recurring event is in the past
       var dtstart = event.getFirstPropertyValue('dtstart');
       var expand = new ICAL.RecurExpansion({component: event, dtstart: dtstart});
       var next;
@@ -606,7 +713,7 @@ function checkSkipEvent(event, icalEvent){
         var diff = next.subtractDate(icalEvent.startDate);
         var tempEnd = icalEvent.endDate.clone();
         tempEnd.addDuration(diff);
-        if (tempEnd.compare(startUpdateTime) < 0) {
+        if (isBeforeSync(tempEnd, calendarTz, endProperty)) {
           countskipped ++;
           continue;
         }
@@ -616,16 +723,21 @@ function checkSkipEvent(event, icalEvent){
       }
 
       if (newStartDate != null){//At least one instance is in the future
-        newStartDate.timezone = icalEvent.startDate.timezone;
+        var startTzid = startProperty.getParameter('tzid');
+        var endTzid = endProperty.getParameter('tzid');
         var diff = newStartDate.subtractDate(icalEvent.startDate);
         icalEvent.endDate.addDuration(diff);
         var newEndDate = icalEvent.endDate;
         icalEvent.endDate = newEndDate;
         icalEvent.startDate = newStartDate;
+        if (startTzid)
+          event.getFirstProperty('dtstart').setParameter('tzid', startTzid);
+        if (endTzid)
+          event.getFirstProperty('dtend').setParameter('tzid', endTzid);
 
         var rrule = event.getFirstProperty('rrule');
-        var recur = rrule.getFirstValue();
-        if (recur.isByCount()) {
+        var recur = rrule?.getFirstValue();
+        if (recur?.isByCount()) {
           recur.count -= countskipped;
           rrule.setValue(recur);
         }
@@ -634,7 +746,7 @@ function checkSkipEvent(event, icalEvent){
         exDates.forEach(function(e){
           var values = e.getValues();
           values = values.filter(function(value){
-            return (new ICAL.Time.fromString(value.toString()) > newStartDate);
+            return getIcalInstant(value, calendarTz, e) >= getIcalInstant(newStartDate, calendarTz, startProperty);
           });
           if (values.length == 0){
             event.removeProperty(e);
@@ -651,8 +763,8 @@ function checkSkipEvent(event, icalEvent){
         rdates.forEach(function(r){
           var vals = r.getValues();
           vals = vals.filter(function(v){
-            var valTime = new ICAL.Time.fromString(v.toString(), r);
-            return (valTime.compare(startUpdateTime) >= 0 && valTime.compare(icalEvent.startDate) > 0)
+            return !isBeforeSync(v, calendarTz, r) &&
+              getIcalInstant(v, calendarTz, r) > getIcalInstant(newStartDate, calendarTz, startProperty);
           });
           if (vals.length == 0){
             event.removeProperty(r);
@@ -672,15 +784,18 @@ function checkSkipEvent(event, icalEvent){
     }
 
     //Check and filter recurrence-exceptions
-    for (i=0; i<icalEvent.except.length; i++){
+    for (var exception of icalEvent.except){
+      var movedToPast = isBeforeSync(exception.startDate, calendarTz, exception.component.getFirstProperty('dtstart'));
+      var originallyInPast = isBeforeSync(exception.recurrenceId, calendarTz, exception.component.getFirstProperty('recurrence-id'));
+      var instance = ICAL.Time.fromString(getRecurrenceId(exception.component, calendarTz));
       //Exclude the instance if it was moved from future to past
-      if((icalEvent.except[i].startDate.compare(startUpdateTime) < 0) && (icalEvent.except[i].recurrenceId.compare(startUpdateTime) >= 0)){
-        Logger.log("Creating EXDATE for exception at " + icalEvent.except[i].recurrenceId.toString());
-        icalEvent.component.addPropertyWithValue('exdate', icalEvent.except[i].recurrenceId.toString());
+      if(movedToPast && !originallyInPast){
+        Logger.log("Creating EXDATE for exception at " + instance);
+        icalEvent.component.addPropertyWithValue('exdate', instance);
       }//Re-add the instance if it is moved from past to future
-      else if((icalEvent.except[i].startDate.compare(startUpdateTime) >= 0) && (icalEvent.except[i].recurrenceId.compare(startUpdateTime) < 0)){
-        Logger.log("Creating RDATE for exception at " + icalEvent.except[i].recurrenceId.toString());
-        icalEvent.component.addPropertyWithValue('rdate', icalEvent.except[i].recurrenceId.toString());
+      else if(!movedToPast && originallyInPast){
+        Logger.log("Creating RDATE for exception at " + instance);
+        icalEvent.component.addPropertyWithValue('rdate', instance);
         skip = false;
       }
     }
@@ -692,7 +807,7 @@ function checkSkipEvent(event, icalEvent){
     }
   }
   else{//normal events
-    if (icalEvent.endDate.compare(startUpdateTime) < 0){
+    if (isBeforeSync(icalEvent.endDate, calendarTz, endProperty)){
       icsEventsIds.splice(icsEventsIds.indexOf(event.getFirstPropertyValue('uid').toString()),1);
       Logger.log("Skipping previous event " + event.getFirstPropertyValue('uid').toString());
       return true;
@@ -707,37 +822,30 @@ function checkSkipEvent(event, icalEvent){
  *
  * @param {Calendar.Event} recEvent - The event instance to process
  */
-function processEventInstance(recEvent){
+function processEventInstance(recEvent, calendarTz){
   Logger.log("ID: " + recEvent.extendedProperties.private["id"] + " | Date: "+ recEvent.recurringEventId);
 
   var eventInstanceToPatch = callWithBackoff(function(){
     return Calendar.Events.list(targetCalendarId,
       { singleEvents : true,
-        privateExtendedProperty : "fromGAS=true",
         privateExtendedProperty : "rec-id=" + recEvent.extendedProperties.private["id"] + "_" + recEvent.recurringEventId
-      }).items;
+      }).items || [];
   }, defaultMaxRetries);
 
   if (eventInstanceToPatch == null || eventInstanceToPatch.length == 0){
-    if (recEvent.recurringEventId.length == 10){
-      recEvent.recurringEventId += "T00:00:00Z";
-    }
-    else if (recEvent.recurringEventId.substr(-1) !== "Z"){
-      recEvent.recurringEventId += "Z";
-    }
+    var instanceStart = getIcalInstant(ICAL.Time.fromString(recEvent.recurringEventId), calendarTz).toISOString();
     eventInstanceToPatch = callWithBackoff(function(){
        return Calendar.Events.list(targetCalendarId,
         { singleEvents : true,
           orderBy : "startTime",
           maxResults: 1,
-          timeMin : recEvent.recurringEventId,
-          privateExtendedProperty : "fromGAS=true",
+          timeMin : instanceStart,
           privateExtendedProperty : "id=" + recEvent.extendedProperties.private["id"]
-        }).items;
+        }).items || [];
     }, defaultMaxRetries);
   }
 
-  if (eventInstanceToPatch !== null && eventInstanceToPatch.length == 1){
+  if (eventInstanceToPatch?.length == 1){
     if (modifyExistingEvents){
       Logger.log("Updating existing event instance");
       callWithBackoff(function(){
@@ -804,7 +912,7 @@ function processTasks(responses){
   var icsTasksIds = [];
   var vtasks = [];
 
-  for (var resp of responses){
+  for (var [resp] of responses){
     var jcalData = ICAL.parse(resp);
     var component = new ICAL.Component(jcalData);
 
@@ -848,10 +956,10 @@ function processTasks(responses){
  * Parses the provided ICAL.Component to find all recurrence rules.
  *
  * @param {ICAL.Component} vevent - The event to parse
- * @param {number} utcOffset - utc offset of the target calendar
+ * @param {string} calendarTz - IANA time zone of the event (or target for floating times)
  * @return {Array.String} Array with all recurrence components found in the provided event
  */
-function parseRecurrenceRule(vevent, utcOffset){
+function parseRecurrenceRule(vevent, calendarTz){
   var recurrenceRules = vevent.getAllProperties('rrule');
   var exRules = vevent.getAllProperties('exrule');//deprecated, for compatibility only
   var exDates = vevent.getAllProperties('exdate');
@@ -860,14 +968,10 @@ function parseRecurrenceRule(vevent, utcOffset){
   var recurrence = [];
   for (var recRule of recurrenceRules){
     var recIcal = recRule.toICALString();
-    var adjustedTime;
-
-    var untilMatch = RegExp("(.*)(UNTIL=)(\\d\\d\\d\\d)(\\d\\d)(\\d\\d)T(\\d\\d)(\\d\\d)(\\d\\d)(;.*|\\b)", "g").exec(recIcal);
-    if (untilMatch != null) {
-      adjustedTime = new Date(Date.UTC(parseInt(untilMatch[3],10),parseInt(untilMatch[4], 10)-1,parseInt(untilMatch[5],10), parseInt(untilMatch[6],10), parseInt(untilMatch[7],10), parseInt(untilMatch[8],10)));
-      adjustedTime = (Utilities.formatDate(new Date(adjustedTime - utcOffset), "etc/GMT", "YYYYMMdd'T'HHmmss'Z'"));
-      recIcal = untilMatch[1] + untilMatch[2] + adjustedTime + untilMatch[9];
-    }
+    recIcal = recIcal.replace(/UNTIL=(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?=;|$)/, function(_, y, m, d, h, min, s){
+      var instant = Utilities.parseDate(`${y}-${m}-${d}T${h}:${min}:${s}`, calendarTz, "yyyy-MM-dd'T'HH:mm:ss");
+      return "UNTIL=" + Utilities.formatDate(instant, "UTC", "yyyyMMdd'T'HHmmss'Z'");
+    });
 
     recurrence.push(recIcal);
   }
